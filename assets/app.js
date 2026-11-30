@@ -1693,7 +1693,7 @@
     $('.top .who-wrap')?.remove();
     if (!me) return;
     $('.top').append(h('div', { class: 'who-wrap' },
-      h('span', { class: 'who' }, me.name, isManager() ? h('small', { text: '관리자' }) : null),
+      h('span', { class: 'who' }, me.name, isManager() ? h('small', { text: me.title || '관리자' }) : null),
       h('button', { type: 'button', class: 'link', onclick: logout }, '로그아웃')));
   }
 
