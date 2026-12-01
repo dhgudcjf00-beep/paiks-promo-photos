@@ -654,7 +654,7 @@
           b[kind] = [...extra, ...fresh];
         }
       }
-      b.loaded = true;
+      b.loaded = true; b.at = Date.now();
     } catch { b.failed = true; }
     b.loading = false;
     if (storeView && storeView.code === store.code) storeView.paintTable();
@@ -706,6 +706,49 @@
     };
     return { get: (id) => run('readonly', (s) => s.get(id)), put: (id, url) => run('readwrite', (s) => s.put(url, id)), del: (id) => run('readwrite', (s) => s.delete(id)) };
   })();
+
+  // 고른 사진은 서버 저장이 끝날 때까지 이 기기에 잠시 둔다. 휴대폰이 카메라·갤러리를 열면서 이 화면을 새로 열어 버려도,
+  // 그 점포 화면을 다시 열면 이어서 올린다(예전에는 올리던 사진이 아무 표시 없이 사라졌다). 3일 지난 것은 버린다. 막혀 있으면 그냥 건너뛴다.
+  const PEND_MS = 3 * 24 * 60 * 60 * 1000;
+  const pendDB = (() => {
+    let opened = null;
+    const open = () => opened || (opened = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open('promo-pending', 1);
+        req.onupgradeneeded = () => req.result.createObjectStore('p');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+        req.onblocked = () => resolve(null);
+      } catch { resolve(null); }
+    }));
+    const run = async (mode, fn) => {
+      const db = await open();
+      if (!db) return undefined;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction('p', mode);
+          const req = fn(tx.objectStore('p'));
+          tx.oncomplete = () => resolve(req && req.result !== undefined ? req.result : undefined);
+          tx.onerror = () => resolve(undefined);
+          tx.onabort = () => resolve(undefined);
+        } catch { resolve(undefined); }
+      });
+    };
+    // 내가 넣은 것일 때만 지운다(그사이 같은 칸에 새로 고른 사진이 들어왔으면 그대로 둔다)
+    const delMine = (k, tok) => run('readwrite', (s) => { const g = s.get(k); g.onsuccess = () => { if (g.result && g.result.tok === tok) s.delete(k); }; return g; });
+    return {
+      put: (k, v) => run('readwrite', (s) => s.put(v, k)),
+      delMine,
+      list: async () => {
+        const all = (await run('readonly', (s) => s.getAll())) || [];
+        const now = Date.now();
+        all.filter((p) => !p || !p.k || !p.file || !(now - p.t < PEND_MS)).forEach((p) => { if (p && p.k) delMine(p.k, p.tok); });
+        return all.filter((p) => p && p.k && p.file && now - p.t < PEND_MS);
+      },
+    };
+  })();
+  const pendKey = (who, storeCode, kind, slot) => `${who}|${storeCode}|${kind}|${slot}`;
+  const pendBusy = new Map(); // 이 화면에서 지금 올리고 있는 사진 -> 표(다른 점포에 갔다 와도 같은 사진을 두 번 보내지 않게)
 
   const repaintStore = (code) => { if (storeView && storeView.code === code) storeView.paintTable(); };
 
@@ -1180,7 +1223,7 @@
     }
 
     // 사진을 고르면 그 자리에 바로 올린다
-    async function send(kind, slot, file) {
+    async function send(kind, slot, file, kept0) { // kept0: 이어 올리는 사진의 보관분 { tok } (이미 보관돼 있어 다시 넣지 않는다: 처음 고른 시각·3일 기한이 그대로)
       const key = `${kind}:${slot}`;
       const prev = working.get(key);
       if (prev && (prev.state === 'up' || prev.state === 'wait')) return;
@@ -1188,13 +1231,20 @@
       const codeAt = reqCode(), whoAt = me ? me.name : '', genAt = startGen; // 사진을 고른 그때의 계정으로 올린다(기다리는 사이 다시 로그인해도 바뀌지 않게)
       const st = { state: uploadQ.running < UPLOAD_PARALLEL ? 'up' : 'wait', file, url: prev && prev.file === file ? prev.url : URL.createObjectURL(file) };
       working.set(key, st); notice = ''; uploadedHere.add(code); paintTable();
+      // 서버 저장이 끝날 때까지 이 기기에 둔다(화면이 새로 열려도 이어 올리게). 저장됐거나 다시 보내도 소용없으면 지운다.
+      const pkey = pendKey(whoAt, store.code, kind, slot);
+      const tok = kept0 ? kept0.tok : `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+      const kept = (kept0 || !whoAt) ? Promise.resolve() : pendDB.put(pkey, { k: pkey, tok, who: whoAt, store: store.code, kind, slot, name: file.name || 'photo.jpg', file, t: Date.now() });
+      const unkeep = () => { if (whoAt) kept.then(() => pendDB.delMine(pkey, tok)); };
+      pendBusy.set(pkey, tok);
       try {
         await schedule(async () => {
           st.state = 'up';
           if (storeView && storeView.code === code) storeView.paintTable();
-          const blob = await compress(file);
+          const blob = await compress(file).catch((e) => { throw Object.assign(e || new Error('compress'), { local: true }); }); // 이 기기에서 열 수 없는 사진은 다시 해도 안 된다
           const tiny = DEMO ? '' : await fitThumb(blob).catch(() => ''); // 서버가 사진에 붙여 영구 보관하도록 작은 사진을 함께 보낸다(1만 8천 자 이하)
           const res = await sendPhoto(store, kind, slot, file.name, blob, tiny, codeAt, whoAt);
+          unkeep(); // 서버에 저장됐다
           if (genAt !== startGen) { URL.revokeObjectURL(st.url); working.delete(key); return; } // 올리는 사이 계정이 바뀌었다: 서버에는 원래 계정으로 저장됐고, 새 계정 화면·현황에는 넣지 않는다
           const replaced = await remember(store, kind, slot, blob, res || {}, tiny);
           URL.revokeObjectURL(st.url); working.delete(key);
@@ -1207,10 +1257,37 @@
         setTimeout(flushSaved, 60); // 줄 서 있던 사진까지 모두 끝났을 때 한 번만 알려 준다
       } catch (err) {
         st.state = 'error';
+        if (err && (err.local || NO_RETRY.has(err.code))) unkeep(); // 다시 보내도 소용없는 것은 남겨 두지 않는다(연결 문제는 남겨 두고 다음에 이어 올린다)
         if (err && err.code === 'bad_code') notice = '접속 코드가 맞지 않아 올리지 못했어요. 로그아웃한 뒤 코드를 다시 입력해 주세요.';
         setTimeout(flushSaved, 60);
       }
+      if (pendBusy.get(pkey) === tok) pendBusy.delete(pkey);
       if (storeView && storeView.code === code) storeView.paintTable(); // 그 사이 다른 화면에 갔다 왔어도 지금 열린 화면에 그린다
+    }
+
+    // 지난번에 올리다 멈춘 사진(이 기기에 남은 것)을 이어서 올린다. 그 칸에 더 나중 사진이 이미 올라가 있으면(이미 저장됐거나 다른 사람이 바꿈) 버린다.
+    async function resumePending() {
+      const who = me ? me.name : '', gen = startGen, view0 = storeView;
+      if (!who) return;
+      const list = (await pendDB.list()).filter((p) => p.who === who && p.store === code && !pendBusy.has(p.k) && SLOT_KEYS.has(p.slot) && (p.kind === 'before' || p.kind === 'after'));
+      if (!list.length || gen !== startGen || storeView !== view0) return;
+      // 그 칸의 지금 사진과 견주려면 최신 목록이 있어야 한다: 예전에 받아 둔 목록이면 다시 받고, 끝내 못 받으면 이번에는 올리지 않고 둔다(다음에 이 화면을 열 때 다시 본다)
+      const b0 = book(code);
+      if (b0.loaded && !b0.loading && Date.now() - (b0.at || 0) > 15000) { b0.loaded = false; loadPhotos(store); }
+      for (let i = 0; i < 40 && book(code).loading; i += 1) await new Promise((r) => setTimeout(r, 500));
+      if (gen !== startGen || storeView !== view0) return;
+      const b = book(code);
+      if (!b.loaded) return;
+      let n = 0;
+      for (const p of list) {
+        if (pendBusy.has(p.k) || working.has(`${p.kind}:${p.slot}`)) continue;
+        const cur = b[p.kind].find((e) => e.slot === p.slot);
+        if (cur && Date.parse(cur.t) >= p.t) { pendDB.delMine(p.k, p.tok); continue; } // 이미 저장됐거나 그 뒤에 다른 사진으로 바뀌었다
+        const f = p.file instanceof File ? p.file : new File([p.file], p.name || 'photo.jpg', { type: (p.file && p.file.type) || 'image/jpeg' });
+        n += 1;
+        send(p.kind, p.slot, f, { tok: p.tok });
+      }
+      if (n) snack(`올리다 멈춘 사진 ${n}장을 이어서 올려요`, '다 올라갈 때까지 이 화면을 닫지 말아 주세요');
     }
 
     view.replaceChildren(h('div', { class: 'wrap' }, h('div', { class: 'sgrid' },
@@ -1233,6 +1310,7 @@
     autoTour('store', STORE_STEPS, (hs) => hs.startsWith('#/store/'), 1200);
     loadPhotos(store);
     loadComments();
+    resumePending();
   }
 
   // ---------- 사진 처리·전송 ----------
@@ -1286,6 +1364,7 @@
   const justSaved = [];
   const uploadedHere = new Set(); // 이 화면에서 사진을 올린 점포(완료가 되면 한 번 알려 주려고)
   let justCompleted = ''; // 방금 올린 사진으로 모든 항목이 채워진 점포 이름
+  const SLOT_KEYS = new Set(SECTIONS.flatMap((sec) => sec.items.map((it) => it[0])));
   const slotLabel = (slot) => { for (const sec of SECTIONS) for (const it of sec.items) if (it[0] === slot) return it[1]; return slot; };
   function flushSaved() {
     if (uploadQ.running || uploadQ.waiting.length || !justSaved.length) return;
@@ -1710,6 +1789,20 @@
     mountWho();
     if (!routed) { window.addEventListener('hashchange', render); routed = true; }
     render();
+    notePending();
+  }
+
+  // 다른 점포에 올리다 멈춘 사진이 이 기기에 남아 있으면 한 번 알려 준다(그 점포 화면을 열면 이어서 올라간다)
+  async function notePending() {
+    if (!me) return;
+    const gen = startGen, who = me.name;
+    const list = (await pendDB.list()).filter((p) => p.who === who);
+    if (gen !== startGen || !me || !list.length) return;
+    const cur = storeView && /^#\/store\//.test(location.hash) ? storeView.code : '';
+    const codes = [...new Set(list.map((p) => p.store))].filter((c) => c !== cur && data.byCode.has(c));
+    if (!codes.length) return;
+    const first = data.byCode.get(codes[0]).name;
+    snack('올리다 멈춘 사진이 있어요', `${first}${codes.length > 1 ? ` 외 ${codes.length - 1}곳` : ''} 화면을 열면 이어서 올라가요`);
   }
 
   // 이미 받아 둔 내용이 있으면 바로 보여주고, 최신 내용은 뒤에서 받아 바뀐 것만 다시 그린다
