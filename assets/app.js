@@ -752,6 +752,25 @@
 
   const repaintStore = (code) => { if (storeView && storeView.code === code) storeView.paintTable(); };
 
+  // 사진 고르기 창이 열린 사이 화면이 새로 열리면(아이폰이 메모리가 모자라 페이지를 다시 띄우는 경우) 고른 사진은 넘어오지 않는다.
+  // 그런 일이 있었는지 알 수 있게 고르기 창을 열 때 표시해 두고, 사진을 받거나 취소하면 지운다. 새로 열린 화면에 표시가 남아 있으면 한 번 알려 준다.
+  const pickMark = {
+    seen: false,
+    set(code) { const t = Date.now(); try { sessionStorage.setItem('picking', JSON.stringify({ code, t })); } catch { /* 못 남겨도 올리기는 그대로 */ } return t; },
+    clear(t) { // 그 고르기 창이 남긴 표시만 지운다(늦게 온 신호가 새로 연 창의 표시를 지우지 않게)
+      try { const m = JSON.parse(sessionStorage.getItem('picking') || 'null'); if (m && m.t === t) sessionStorage.removeItem('picking'); } catch { /* 없으면 그만 */ }
+    },
+    take(code) { // 페이지가 열린 뒤 첫 점포 화면에서만 본다
+      if (pickMark.seen) return false;
+      pickMark.seen = true;
+      try {
+        const m = JSON.parse(sessionStorage.getItem('picking') || 'null');
+        sessionStorage.removeItem('picking');
+        return !!m && m.code === code && Date.now() - m.t < 180000;
+      } catch { return false; }
+    },
+  };
+
   // 작은 미리보기를 만든다. 사진(파일 또는 data 주소)을 받아, 글자 길이가 maxChars 이하인 작은 jpg 주소 글자로 돌려준다.
   // 서버는 이 글자를 사진 파일의 '설명' 칸에 붙여 영구 보관한다(칸이 2만 4천 자까지는 받는 것을 확인해서 2만 2천 자 이하로 맞춘다).
   // 화질: ① 크게 줄일 때는 절반씩 줄여 가며 고품질로 그린다(한 번에 크게 줄이면 계단·거친 무늬가 생겨 "깨져" 보인다)
@@ -950,8 +969,24 @@
     ls.set('last-store', code);
 
     const working = new Map(); // "before:front" -> { state: 'up' | 'error', file, url }  올리는 중이거나 실패한 칸
-    let notice = '';
+    let notice = pickMark.take(code) ? '방금 사진을 고르던 중에 화면이 새로 열렸어요. 사진이 올라가지 않았으면 다시 골라 주세요.' : '';
     let onlyEmpty = false; // 빈 칸만 보기
+    // 사진 고르기 창은 표 바깥에 고정된 입력칸 하나로 연다. 칸마다 입력칸을 두면, 고르는 사이 표가 다시 그려질 때(미리보기 도착·다른 사진 완료 등)
+    // 열어 둔 입력칸이 화면에서 떨어져 아이폰 사파리가 고른 사진을 버린다(올렸는데 무시됨). 고정 입력칸은 표를 다시 그려도 그대로 남는다.
+    let pickFor = null; // 지금 열린 고르기 창이 채울 칸 { kind, slot, gen, mark }
+    const picker = h('input', { type: 'file', accept: 'image/*', tabindex: '-1', 'aria-hidden': 'true', style: 'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none;',
+      onchange: (e) => {
+        const f = e.target.files && e.target.files[0], t = pickFor;
+        e.target.value = ''; pickFor = null;
+        if (t) pickMark.clear(t.mark);
+        // 그사이 계정이 바뀌었거나 이 점포 화면을 떠났으면(같은 점포를 다시 열었어도 다른 화면이다) 올리지 않는다
+        if (!f || !t || t.gen !== startGen || !storeView || storeView.paintTable !== paintSoon) return;
+        send(t.kind, t.slot, f);
+      },
+      oncancel: () => { if (pickFor) pickMark.clear(pickFor.mark); pickFor = null; } });
+    const openPick = (kind, slot) => { pickFor = { kind, slot, gen: startGen, mark: pickMark.set(code) }; picker.click(); };
+    // 칸(빈 칸·바꾸기)을 누르면: 칸 안 입력칸의 창 열기는 취소하고, 누른 그 자리에서 바로 고정 입력칸의 창을 연다(키보드로 눌러도 같은 길)
+    const pickTap = (kind, slot) => (e) => { e.preventDefault(); openPick(kind, slot); };
     const sheetHost = h('div', {});
     const progress = h('p', { class: 'progress' });
     const upokTx = h('span', { text: '업로드 완료' });
@@ -1107,10 +1142,10 @@
       const entry = b[kind].find((e) => e.slot === slot);
       const col = COL[kind];
       // 올린 사진 목록을 아직 못 받았어도 바로 올릴 수 있다(같은 자리에 이미 있으면 구글 쪽에서 새 사진으로 바꾼다)
-      const pick = h('input', { type: 'file', accept: 'image/*', 'aria-label': `${label} ${col} 고르기`,
-        onchange: (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) send(kind, slot, f); } });
+      // 이 칸의 입력칸은 누르는 자리(키보드 포함)만 맡고, 고르기 창은 표 바깥의 고정 입력칸으로 연다(위 picker 설명)
+      const pick = h('input', { type: 'file', accept: 'image/*', 'aria-label': `${label} ${col} 고르기` });
       if (!entry && !st) {
-        return h('label', { class: 'cell blank' }, pick, h('span', { class: 'fill' }, h('b', { text: '+' }), h('small', { text: col })));
+        return h('label', { class: 'cell blank', onclick: pickTap(kind, slot) }, pick, h('span', { class: 'fill' }, h('b', { text: '+' }), h('small', { text: col })));
       }
       let shot;
       if (st) {
@@ -1131,7 +1166,7 @@
         st && st.state === 'up' ? h('div', { class: 'spin-over', role: 'status' }, spinnerSvg(30, 5)) : null,
         st && st.state !== 'error' ? h('span', { class: 'st', text: st.state === 'wait' ? '대기 중' : '올리는 중' }) : null,
         st && st.state === 'error' ? h('button', { type: 'button', class: 'st retry', onclick: () => send(kind, slot, st.file), text: '실패, 다시 시도' }) : null,
-        !st ? h('label', { class: 'swap' }, pick, '바꾸기') : null,
+        !st ? h('label', { class: 'swap', onclick: pickTap(kind, slot) }, pick, '바꾸기') : null,
         !st ? h('button', { type: 'button', class: 'del', 'aria-label': `${label} ${col} 사진 지우기`, onclick: (ev) => { ev.stopPropagation(); deletePhoto(kind, slot, label, entry); } }, '×') : null);
     }
 
@@ -1226,7 +1261,10 @@
     async function send(kind, slot, file, kept0) { // kept0: 이어 올리는 사진의 보관분 { tok } (이미 보관돼 있어 다시 넣지 않는다: 처음 고른 시각·3일 기한이 그대로)
       const key = `${kind}:${slot}`;
       const prev = working.get(key);
-      if (prev && (prev.state === 'up' || prev.state === 'wait')) return;
+      if (prev && (prev.state === 'up' || prev.state === 'wait')) { // 올리는 중인 칸: 새로 고른 사진은 말없이 버리지 않고 알려 준다
+        if (file !== prev.file) { notice = '이 칸은 아직 올리는 중이에요. 다 올라간 뒤에 다시 바꿔 주세요.'; paintTable(); }
+        return;
+      }
       if (prev && prev.file !== file) URL.revokeObjectURL(prev.url);
       const codeAt = reqCode(), whoAt = me ? me.name : '', genAt = startGen; // 사진을 고른 그때의 계정으로 올린다(기다리는 사이 다시 로그인해도 바뀌지 않게)
       const st = { state: uploadQ.running < UPLOAD_PARALLEL ? 'up' : 'wait', file, url: prev && prev.file === file ? prev.url : URL.createObjectURL(file) };
@@ -1297,7 +1335,7 @@
         h('p', { class: 'sub', text: [store.team, store.sv && `${store.sv} 담당`].filter(Boolean).join(' ') }),
         h('button', { type: 'button', class: 'pill tourbtn', id: 'tour-store', onclick: () => startTour('store', STORE_STEPS) }, '사용 방법'),
         progrow, confirmRow, improveBtn, commentsHost),
-      sheetHost)));
+      sheetHost), picker));
     // 작은 사진이 하나씩 도착할 때마다 표를 통째로 다시 그리지 않도록, 한 화면 프레임에 한 번만 그린다
     let paintQueued = false;
     const paintSoon = () => {
